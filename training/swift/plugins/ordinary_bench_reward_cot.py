@@ -10,10 +10,92 @@ ORDINARY-BENCH CoT ms-swift 奖励函数插件。
 import json
 import logging
 import math
+import os
+import random
 import re
+import threading
+from datetime import datetime, timezone
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
+
+# ── Rollout 日志：记录模型实际输出用于训练监控 ──
+_ROLLOUT_LOG_INTERVAL = 50   # 每 50 次调用记录一批
+_ROLLOUT_SAMPLE_SIZE = 4     # 每批最多采样 4 条
+_rollout_call_count = 0
+_rollout_lock = threading.Lock()
+_rollout_log_dir = os.environ.get("ROLLOUT_LOG_DIR", "")
+
+
+def _get_rollout_log_path() -> Optional[str]:
+    if not _rollout_log_dir:
+        return None
+    return os.path.join(_rollout_log_dir, "rollout_log.jsonl")
+
+
+def _maybe_log_rollout(
+    completions: List[str],
+    solution: List[str],
+    accuracy_scores: List[float],
+    kwargs: dict,
+):
+    """周期性采样 rollout 并写入 JSONL 日志。"""
+    global _rollout_call_count
+    log_path = _get_rollout_log_path()
+    if log_path is None:
+        return
+
+    with _rollout_lock:
+        _rollout_call_count += 1
+        current_count = _rollout_call_count
+
+    if current_count % _ROLLOUT_LOG_INTERVAL != 0:
+        return
+
+    n = len(completions)
+    sample_indices = random.sample(range(n), min(_ROLLOUT_SAMPLE_SIZE, n))
+
+    samples = []
+    for idx in sample_indices:
+        completion = completions[idx]
+        sol_str = solution[idx]
+        try:
+            gt = json.loads(sol_str)
+        except (json.JSONDecodeError, TypeError):
+            continue
+
+        think_dict, answer_tag, parse_info = _parse_think_block(completion)
+        reasoning_score = _score_reasoning(completion, gt)
+        format_score = _score_format(completion, gt)
+
+        samples.append({
+            "completion": completion[:500],  # 截断避免日志过大
+            "solution_type": gt.get("type"),
+            "gt_answer": gt.get("answer"),
+            "scores": {
+                "accuracy": accuracy_scores[idx],
+                "reasoning": round(reasoning_score, 4),
+                "format": round(format_score, 4),
+            },
+            "think_keys": parse_info.get("think_keys", []),
+            "parse_path": _parse_answer_with_path(completion, gt.get("type", ""))[1],
+            "completion_length": len(completion or ""),
+        })
+
+    if not samples:
+        return
+
+    record = {
+        "call_count": current_count,
+        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+        "samples": samples,
+    }
+
+    try:
+        with open(log_path, "a") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        logger.warning("rollout log write failed: %s", e)
 
 SUPPORTED_THINK_KEYS = {
     "task",
@@ -418,6 +500,7 @@ class OrdinaryBenchCotAccuracyORM:
                 scores.append(0.0)
                 continue
             scores.append(_score_accuracy(completion, gt))
+        _maybe_log_rollout(completions, solution, scores, kwargs)
         return scores
 
 

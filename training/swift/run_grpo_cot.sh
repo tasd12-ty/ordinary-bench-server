@@ -163,6 +163,8 @@ if [ -n "$RESUME_FROM_CHECKPOINT" ]; then
     EXTRA_ARGS+=(--resume_from_checkpoint "$RESUME_FROM_CHECKPOINT")
 fi
 
+export ROLLOUT_LOG_DIR="$OUTPUT_DIR"
+
 env \
     NPROC_PER_NODE="$N_GPUS" \
     NNODES="$NNODES" \
